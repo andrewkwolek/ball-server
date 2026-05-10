@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Ball Tracker</title>
+  <style>
+    body { background: #111; color: #eee; font-family: sans-serif; text-align: center; }
+    video { background: #000; border-radius: 8px; margin: 10px 0; }
+  </style>
+</head>
+<body>
+  <h2>Ball Tracker</h2>
+  <button id="start">Start Connection</button><br>
+  
+  <video id="v" autoplay muted width="600" height="600"></video>
+  <canvas id="c" width="600" height="600" style="display:none"></canvas>
+  
+  <p>
+    Truth: <span id="t_val">—</span> | 
+    Detected: <span id="d_val">—</span> | 
+    Error: <b id="err">—</b> px
+  </p>
+
+<script>
+const CERT_HASH_HEX = "__CERT_HASH_HEX__";
+const WT_PORT = __WT_PORT__;
+
+const $ = (id) => document.getElementById(id);
+const hexToBytes = (h) => new Uint8Array(h.match(/.{2}/g).map(b => parseInt(b, 16)));
+
+let latestTruth = null;
+
+$('start').onclick = async () => {
+  $('start').disabled = true;
+
+  // 1. Open WebTransport
+  const wt = new WebTransport(`https://0.0.0.0:${WT_PORT}/session`, {
+    serverCertificateHashes: [{ algorithm: 'sha-256', value: hexToBytes(CERT_HASH_HEX) }]
+  });
+  await wt.ready;
+
+  // 2. Setup WebRTC
+  const pc = new RTCPeerConnection();
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.ontrack = (e) => {
+    $('v').srcObject = e.streams[0];
+    startDetection();
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+
+  await new Promise((res) => {
+    if (pc.iceGatheringState === 'complete') return res();
+    pc.addEventListener('icegatheringstatechange', () => {
+      if (pc.iceGatheringState === 'complete') res();
+    });
+  });
+
+  // 3. Signaling over WT Stream
+  const stream = await wt.createBidirectionalStream();
+  const writer = stream.writable.getWriter();
+  await writer.write(new TextEncoder().encode(JSON.stringify({
+    sdp: pc.localDescription.sdp, type: pc.localDescription.type
+  })));
+  await writer.close();
+
+  const reader = stream.readable.getReader();
+  let answerBuf = new Uint8Array(0);
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const next = new Uint8Array(answerBuf.length + value.length);
+    next.set(answerBuf); next.set(value, answerBuf.length);
+    answerBuf = next;
+  }
+  await pc.setRemoteDescription(JSON.parse(new TextDecoder().decode(answerBuf)));
+
+  // 4. Read Telemetry
+  readTelemetry(wt);
+};
+
+async function readTelemetry(wt) {
+  const reader = wt.datagrams.readable.getReader();
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const dv = new DataView(value.buffer, value.byteOffset, value.byteLength);
+    latestTruth = { x: dv.getFloat32(8, false), y: dv.getFloat32(12, false) };
+    $('t_val').textContent = `${latestTruth.x.toFixed(1)}, ${latestTruth.y.toFixed(1)}`;
+  }
+}
+
+function startDetection() {
+  const v = $('v'), c = $('c');
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+
+  const tick = () => {
+    if (v.readyState >= 2 && v.videoWidth > 0) {
+      ctx.drawImage(v, 0, 0, c.width, c.height);
+      const data = ctx.getImageData(0, 0, c.width, c.height).data;
+      
+      let sumX = 0, sumY = 0, count = 0;
+      for (let y = 0; y < c.height; y++) {
+        for (let x = 0; x < c.width; x++) {
+          const i = (y * c.width + x) * 4;
+          const r = data[i], g = data[i+1], b = data[i+2];
+          if (r > 150 && r > g * 2 && r > b * 2) {
+            sumX += x; sumY += y; count++;
+          }
+        }
+      }
+
+      if (count > 50) {
+        const detX = sumX / count, detY = sumY / count;
+        $('d_val').textContent = `${detX.toFixed(1)}, ${detY.toFixed(1)}`;
+        
+        if (latestTruth) {
+          const dx = detX - latestTruth.x, dy = detY - latestTruth.y;
+          $('err').textContent = Math.sqrt(dx*dx + dy*dy).toFixed(2);
+        }
+      } else {
+        $('d_val').textContent = 'no ball';
+      }
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>
